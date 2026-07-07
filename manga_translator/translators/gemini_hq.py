@@ -528,7 +528,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
                 finish_reason = diagnostics.get('finish_reason')
                 finish_reason_str = diagnostics.get('finish_reason_str') or ""
                 if finish_reason and "STOP" not in finish_reason_str.upper():  # 不是成功
-                    attempt += 1
+                    # attempt 已在 while 开头自增，此处不再重复自增（避免双倍计数）
                     log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
 
                     self.logger.warning(f"{self._log_provider_name()} API失败 ({log_attempt}): {diagnostics_text}")
@@ -685,7 +685,7 @@ class GeminiHighQualityTranslator(CommonTranslator):
                     await self._sleep_with_cancel_polling(1)
                     continue
                     
-                attempt += 1
+                # attempt 已在 while 开头自增
                 log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                 self.logger.warning(f"{self._log_provider_name_zh()}出错 ({log_attempt}): {e}")
 

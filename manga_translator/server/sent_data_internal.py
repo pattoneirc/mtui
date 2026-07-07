@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from PIL.Image import Image
 
 from manga_translator import Config
+from manga_translator.server.streaming import _safe_loads
 
 NotifyType = Optional[Callable[[int, Optional[bytes]], None]]
 
@@ -27,7 +28,7 @@ async def fetch_data(url, image: Image, config: Config, headers: Mapping[str, st
     async with aiohttp.ClientSession() as session:
         async with session.post(url, data=data, headers=headers) as response:
             if response.status == 200:
-                return pickle.loads(await response.read())
+                return _safe_loads(await response.read())
             else:
                 raise HTTPException(response.status, detail=await response.text())
 

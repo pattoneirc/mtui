@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import textwrap
+import threading
 import time
 from abc import abstractmethod
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -1381,6 +1382,7 @@ class CommonTranslator(InfererModule):
         self._SPLIT_THRESHOLD = 2  # 重试N次后触发分割
         self._global_attempt_count = 0  # 全局尝试计数器
         self._max_total_attempts = -1  # 全局最大尝试次数
+        self._split_lock = asyncio.Lock()  # 保护并发分割分支的共享状态（self.client / _global_attempt_count）
         self._cancel_check_callback = None  # 取消检查回调
         self._custom_api_params = {}  # 存储自定义API参数
         self._enable_streaming = True
@@ -1784,6 +1786,13 @@ class CommonTranslator(InfererModule):
             final_prompt += "\n\n---\n\n" + output_format_prompt
         else:
             self.logger.info("未启用自动术语提取，但未加载到标准输出格式提示词。")
+        # 强约束：防止 LLM 漏译/合译
+        final_prompt += (
+            "\n\n---\n\n"
+            "STRICT RULE: You MUST translate EVERY text in the input array. "
+            "The number of translations in your output MUST EXACTLY match the number of input texts. "
+            "Never omit, skip, merge, or split any text. If the input has N texts, you MUST output exactly N translations."
+        )
         return final_prompt
 
     def _build_system_prompt_with_glossary(
@@ -1803,7 +1812,13 @@ class CommonTranslator(InfererModule):
             self.logger.info("已启用自动术语提取，使用带 new_terms 输出格式的系统提示词。")
         else:
             self.logger.info("已启用自动术语提取，但未加载到术语提取附加提示词。")
-
+        # 强约束：防止 LLM 漏译/合译
+        final_prompt += (
+            "\n\n---\n\n"
+            "STRICT RULE: You MUST translate EVERY text in the input array. "
+            "The number of translations in your output MUST EXACTLY match the number of input texts. "
+            "Never omit, skip, merge, or split any text. If the input has N texts, you MUST output exactly N translations."
+        )
         return final_prompt
 
     def _build_system_prompt(
@@ -1965,7 +1980,12 @@ class CommonTranslator(InfererModule):
                 text_index += 1
 
         prompt += json.dumps(input_data, ensure_ascii=False, indent=2)
-        prompt += "\n\nCRITICAL: Provide translations in the exact same order as the input array. Follow the OUTPUT FORMAT specified in the System Prompt."
+        total_count = len(input_data)
+        prompt += (
+            f"\n\nCRITICAL: You MUST translate ALL {total_count} texts above, no skipping. "
+            f"Output EXACTLY {total_count} translations in the same order as the input array. "
+            f"Do NOT omit, merge, or split any text. Follow the OUTPUT FORMAT specified in the System Prompt."
+        )
 
         return prompt
 
@@ -2205,17 +2225,12 @@ class CommonTranslator(InfererModule):
 
                 self.logger.info(f"Split: left={len(left_texts)}, right={len(right_texts)}, global_attempts={self._global_attempt_count}/{self._max_total_attempts}")
 
-                # 并发翻译左右两部分（kwargs保持完整传递）
-                try:
-                    left_translations, right_translations = await asyncio.gather(
-                        self._translate_with_split(translator_func, left_texts, split_level + 1, **kwargs),
-                        self._translate_with_split(translator_func, right_texts, split_level + 1, **kwargs),
-                        return_exceptions=False
-                    )
-                except Exception as split_error:
-                    # 如果并发失败，回退到串行处理
-                    self.logger.warning(f"Concurrent split failed, falling back to sequential: {split_error}")
+                # 用 lock 串行化两半，避免并发改写 self.client / _global_attempt_count
+                # （原 asyncio.gather 并发分支会让两个协程同时 _setup_client(force_recreate=True)，
+                #  导致一个协程正在使用的 client 被另一个协程关闭）
+                async with self._split_lock:
                     left_translations = await self._translate_with_split(translator_func, left_texts, split_level + 1, **kwargs)
+                async with self._split_lock:
                     right_translations = await self._translate_with_split(translator_func, right_texts, split_level + 1, **kwargs)
 
                 # 合并结果
@@ -3050,13 +3065,19 @@ def extract_json_payload_from_mixed_text(text: str) -> Tuple[str, bool]:
         return raw, False
     return best_candidate, True
 
-def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]]:
+def parse_hq_response(result_text: str, return_ids: bool = False):
     """
     专门解析HQ翻译器的响应，支持提取翻译和新术语
     Parse HQ translator response, supporting extraction of translations and new terms
-    
+
+    Args:
+        result_text: 模型返回的原始文本
+        return_ids: 是否额外返回 {id: translation} 映射，用于增量补翻对齐
+
     Returns:
-        (translations, new_terms)
+        return_ids=False: (translations, new_terms)
+        return_ids=True: (translations, new_terms, id_to_translation)
+        其中 id_to_translation 是 {id: translation_str} 字典；若模型未返回 id，则为空字典
     """
     import json
     import logging
@@ -3067,14 +3088,75 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
     # 统一的编码清理
     result_text = sanitize_text_encoding(result_text)
     result_text = normalize_model_output_text(result_text)
+
+    # id → translation 映射，仅当 return_ids=True 时返回
+    id_to_translation = {}
+
+    # 从 parsed 结构中提取 id→translation，返回 (out_trans, out_terms, out_id_map)
+    def _extract_ids_from_parsed(parsed) -> dict:
+        """从已解析的 JSON 对象中提取 {id: translation} 映射。"""
+        id_map = {}
+        try:
+            if isinstance(parsed, dict):
+                trans_list = parsed.get("translations") or parsed.get("t") or []
+                if isinstance(trans_list, list):
+                    for item in trans_list:
+                        if isinstance(item, dict) and 'id' in item:
+                            text = item.get('translation') or item.get('text') or ''
+                            try:
+                                id_map[str(item['id'])] = str(text) if text is not None else ""
+                            except (TypeError, ValueError):
+                                pass
+            elif isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and 'id' in item:
+                        text = item.get('translation') or item.get('text') or ''
+                        try:
+                            id_map[str(item['id'])] = str(text) if text is not None else ""
+                        except (TypeError, ValueError):
+                            pass
+        except Exception:
+            pass
+        return id_map
+
+    # 直接尝试解析整段文本为 JSON（兼容 Qwen 等模型返回纯 JSON 格式）
+    try:
+        direct_parsed = json.loads(result_text.strip())
+        if isinstance(direct_parsed, dict):
+            trans_list = direct_parsed.get("translations") or direct_parsed.get("t")
+            if isinstance(trans_list, list) and len(trans_list) > 0:
+                if isinstance(trans_list[0], dict):
+                    out_trans = []
+                    for item in trans_list:
+                        text = item.get('translation') or item.get('text') or ''
+                        out_trans.append(str(text) if text is not None else "")
+                    terms_list = direct_parsed.get("new_terms") or direct_parsed.get("glossary") or []
+                    out_terms = list(terms_list) if isinstance(terms_list, list) else []
+                    if return_ids:
+                        id_to_translation = _extract_ids_from_parsed(direct_parsed)
+                    logger.info(f"Direct JSON parse OK: {len(out_trans)} translations")
+                    if return_ids:
+                        return out_trans, out_terms, id_to_translation
+                    return out_trans, out_terms
+                else:
+                    out_trans = [str(x) for x in trans_list if x is not None]
+                    logger.info(f"Direct JSON array parse OK: {len(out_trans)} translations")
+                    if return_ids:
+                        return out_trans, [], {}
+                    return out_trans, []
+    except json.JSONDecodeError:
+        pass
+
     extracted_payload, extracted = extract_json_payload_from_mixed_text(result_text)
     if extracted:
         result_text = extracted_payload
         logger.info("Extracted JSON payload from mixed response text")
-    
+
     _original_text = result_text # Keep for logging
     result_text = result_text.strip()
     if not result_text:
+        if return_ids:
+            return [], [], {}
         return [], []
 
     # 1. 从原始文本中收集候选 JSON 片段（兼容流式重复块）
@@ -3175,6 +3257,7 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
 
         out_trans = []
         out_terms = []
+        out_id_map = {}
         try:
             if isinstance(parsed, dict):
                 trans_list = parsed.get("translations")
@@ -3188,6 +3271,11 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
                         for item in trans_list:
                             text = item.get('translation') or item.get('text') or list(item.values())[0]
                             out_trans.append(str(text) if text is not None else "")
+                            if 'id' in item:
+                                try:
+                                    out_id_map[str(item['id'])] = str(text) if text is not None else ""
+                                except (TypeError, ValueError):
+                                    pass
                     else:
                         out_trans = [str(x) for x in trans_list]
 
@@ -3200,9 +3288,14 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
                         for item in parsed:
                             text = item.get('translation') or item.get('text') or list(item.values())[0]
                             out_trans.append(str(text) if text is not None else "")
+                            if 'id' in item:
+                                try:
+                                    out_id_map[str(item['id'])] = str(text) if text is not None else ""
+                                except (TypeError, ValueError):
+                                    pass
                     else:
                         out_trans = [str(x) for x in parsed]
-            return out_trans, out_terms
+            return out_trans, out_terms, out_id_map
         except Exception:
             return None
 
@@ -3213,26 +3306,32 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
         parsed_result = _parse_candidate(c)
         if not parsed_result:
             continue
-        cand_trans, cand_terms = parsed_result
+        cand_trans, cand_terms, cand_id_map = parsed_result
         score = (len(cand_trans), len(cand_terms))
         if score > best_score:
             best_score = score
-            best = (cand_trans, cand_terms)
+            best = (cand_trans, cand_terms, cand_id_map)
 
     if best is not None:
+        if return_ids:
+            return best[0], best[1], best[2]
         return best[0], best[1]
 
     # === 策略3: 正则表达式暴力提取 ===
     logger.warning("JSON parsing failed, falling back to Regex extraction")
-    
+
     # 3.1 尝试提取带ID的对象: {"id": 1, "translation": "..."}
     object_pattern = r'\{\s*"id"\s*:\s*(\d+)\s*,\s*"translation"\s*:\s*"([^"]*(?:\\.[^"]*)*)"\s*\}'
     matches = re.findall(object_pattern, result_text)
-    
+
     if matches:
         logger.info(f"Regex extracted {len(matches)} translations with IDs")
         translations = [match[1].replace('\\"', '"').replace('\\n', '\n') for match in matches]
-        
+        # 正则路径也能提取 id，填充 id_map
+        if return_ids:
+            for match in matches:
+                id_to_translation[str(match[0])] = match[1].replace('\\"', '"').replace('\\n', '\n')
+
         # 尝试提取术语 (简单正则)
         # 假设 new_terms 在后面，格式类似 {"original": "...", ...}
         # 这里的正则很难完美匹配嵌套结构，只能尽力而为
@@ -3240,7 +3339,9 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
         term_matches = re.findall(term_pattern, result_text)
         for tm in term_matches:
             new_terms.append({"original": tm[0], "translation": tm[1], "category": tm[2]})
-            
+
+        if return_ids:
+            return translations, new_terms, id_to_translation
         return translations, new_terms
 
     # 3.2 尝试只提取 translation 字段
@@ -3249,6 +3350,8 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
     if matches:
          logger.warning(f"Regex extracted {len(matches)} translations (no IDs)")
          translations = [match.replace('\\"', '"').replace('\\n', '\n') for match in matches]
+         if return_ids:
+             return translations, [], {}
          return translations, []
 
     # 3.3 最后的兜底：按行分割 (仅当不像JSON时)
@@ -3260,6 +3363,8 @@ def parse_hq_response(result_text: str) -> Tuple[List[str], List[Dict[str, str]]
                 line = line.replace('\\n', '\n').replace('↵', '\n')
                 translations.append(line)
 
+    if return_ids:
+        return translations, new_terms, id_to_translation
     return translations, new_terms
 
 def parse_json_or_text_response(result_text: str) -> List[str]:
@@ -3272,6 +3377,10 @@ def parse_json_or_text_response(result_text: str) -> List[str]:
 
 
 
+
+
+# 保护 merge_glossary_to_file 的并发写入（同步函数，用 threading.Lock）
+_glossary_file_lock = threading.Lock()
 
 
 def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, str]]) -> bool:
@@ -3371,17 +3480,19 @@ def merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, str]]) -> b
         if modified:
             # 确保存储目录存在
             os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-            with open(file_path, 'w', encoding='utf-8') as f:
-                if is_yaml:
-                    from .prompt_loader import _get_yaml
-                    yaml = _get_yaml()
-                    if yaml is not None:
-                        yaml.dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+            # 加锁避免并发写损坏文件（_translate_with_split 并发分支可能同时提取术语）
+            with _glossary_file_lock:
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    if is_yaml:
+                        from .prompt_loader import _get_yaml
+                        yaml = _get_yaml()
+                        if yaml is not None:
+                            yaml.dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+                        else:
+                            # YAML 不可用，回退到 JSON
+                            json.dump(data, f, indent=2, ensure_ascii=False)
                     else:
-                        # YAML 不可用，回退到 JSON
                         json.dump(data, f, indent=2, ensure_ascii=False)
-                else:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
             return True
             
     except Exception as e:

@@ -291,15 +291,15 @@ class AccountService:
     def create_default_admin(
         self,
         username: str = "admin",
-        password: str = "admin123"
+        password: Optional[str] = None
     ) -> Optional[UserAccount]:
         """
         创建默认管理员账号
-        
+
         Args:
             username: 管理员用户名
-            password: 管理员密码
-        
+            password: 管理员密码；为 None 时随机生成 16 位强密码并打印到日志
+
         Returns:
             Optional[UserAccount]: 创建的管理员账号，如果已存在返回 None
         """
@@ -307,7 +307,14 @@ class AccountService:
         if self.accounts:
             logger.info("Users already exist, skipping default admin creation")
             return None
-        
+
+        # 默认密码改为随机生成，避免 admin123 被默认接管
+        if password is None:
+            import secrets as _secrets
+            import string as _string
+            alphabet = _string.ascii_letters + _string.digits
+            password = ''.join(_secrets.choice(alphabet) for _ in range(16))
+
         # 创建默认管理员
         try:
             admin = self.create_user(
@@ -329,11 +336,12 @@ class AccountService:
             )
             admin.must_change_password = True
             self._save_accounts()
-            
+
+            # 用 WARNING 级别打印一次性密码，方便部署者首次登录查看
             logger.warning(
                 f"Created default admin account - "
                 f"Username: {username}, Password: {password} "
-                f"(PLEASE CHANGE THIS PASSWORD IMMEDIATELY!)"
+                f"(随机生成，请立即登录并修改密码！此密码不会再次显示)"
             )
             return admin
         except Exception as e:

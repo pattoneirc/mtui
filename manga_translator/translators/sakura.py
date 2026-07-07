@@ -10,7 +10,7 @@ import logging
 from typing import Callable, List, Tuple
 
 from .common import CommonTranslator, validate_openai_response
-from .keys import SAKURA_API_BASE, SAKURA_DICT_PATH
+from .keys import SAKURA_API_BASE, SAKURA_DICT_PATH, SAKURA_API_KEY
 
 
 class SakuraDict():
@@ -209,12 +209,12 @@ class SakuraTranslator(CommonTranslator):
 
     def __init__(self):
         super().__init__()
-        self.client = openai.AsyncOpenAI(api_key = openai.api_key or 'empty')
+        self.client = openai.AsyncOpenAI(api_key = SAKURA_API_KEY or openai.api_key or 'empty')
         if "/v1" not in SAKURA_API_BASE:
             self.client.base_url = SAKURA_API_BASE + "/v1"
         else:
             self.client.base_url = SAKURA_API_BASE
-        self.client.api_key = "sk-114514"
+        self.client.api_key = SAKURA_API_KEY
         self.temperature = 0.3
         self.top_p = 0.3
         self.frequency_penalty = 0.1
@@ -226,13 +226,18 @@ class SakuraTranslator(CommonTranslator):
     def get_dict_path(self):
         return SAKURA_DICT_PATH
 
-    def detect_and_caculate_repeats(self, s: str, threshold: int = _REPEAT_DETECT_THRESHOLD, remove_all=True) -> Tuple[bool, str, int, str]:
+    def detect_and_caculate_repeats(self, s: str, threshold: int = _REPEAT_DETECT_THRESHOLD, remove_all=True) -> Tuple[bool, str, int, str, int]:
         """
         检测文本中是否存在重复模式,并计算重复次数。
-        返回值: (是否重复, 去除重复后的文本, 重复次数, 重复模式)
+        返回值: (是否重复, 去除重复后的文本, 重复次数, 重复模式, 实际阈值)
         """
         repeated = False
         counts = []
+        count = 1
+        pattern = ''
+        # 输入过短时（空串/单字符）直接返回，避免后续 UnboundLocalError
+        if len(s) < 2:
+            return repeated, s, count, pattern, threshold
         for pattern_length in range(1, len(s) // 2 + 1):
             i = 0
             while i < len(s) - pattern_length:
@@ -501,9 +506,7 @@ class SakuraTranslator(CommonTranslator):
                 server_error_attempt += 1
                 if server_error_attempt >= self._RETRY_ATTEMPTS:
                     self.logger.error(f'Sakura API请求失败。错误信息： {e}')
-                    if isinstance(prompt, list):
-                        return "\n".join(prompt)
-                    return str(prompt)
+                    raise Exception(f'Sakura API请求失败，已重试 {server_error_attempt} 次仍无法成功：{e}')
                 self.logger.warning(f'Sakura因服务器错误而进行重试。尝试次数： {server_error_attempt}，错误信息： {e}')
 
         return response
@@ -556,7 +559,7 @@ class SakuraTranslator(CommonTranslator):
         
         # 提取并返回响应文本
         for choice in response.choices:
-            if 'text' in choice:
+            if hasattr(choice, 'text') and choice.text is not None:
                 return choice.text
 
         return response.choices[0].message.content

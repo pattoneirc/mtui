@@ -56,7 +56,7 @@ def atomic_write_json(file_path: str, data: Dict[str, Any], create_backup: bool 
             with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
-                os.fsync(f.fileno())  # 确保数据写入磁盘
+                # os.fsync(f.fileno())  # REMOVED: causes blocking on Windows event loop
             
             # 原子性地重命名临时文件为目标文件
             # 在 Windows 上，如果目标文件存在，需要先删除

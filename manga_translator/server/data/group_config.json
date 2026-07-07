@@ -6,17 +6,17 @@
       "description": "拥有所有权限的管理员用户组",
       "parameter_config": {
         "translator": {
-          "translator": "vertex_hq",
+          "translator": "openai",
           "target_lang": "CHS",
           "keep_lang": "none",
-          "high_quality_prompt_path": "dict/wyxxl.json",
+          "high_quality_prompt_path": "dict/ai_colorizer_prompt.yaml",
           "extract_glossary": true,
           "enable_streaming": false,
           "no_text_lang_skip": false,
           "max_requests_per_minute": 0
         },
         "ocr": {
-          "ocr": "48px",
+          "ocr": "paddleocr_latin",
           "secondary_ocr": "mocr",
           "use_hybrid_ocr": true,
           "min_text_length": 0,
@@ -64,11 +64,11 @@
           "force_use_torch_inpainting": false
         },
         "upscale": {
-          "upscaler": "mangajanai",
+          "upscaler": "realcugan",
           "upscale_ratio": null,
           "revert_upscaling": false,
           "tile_size": 400,
-          "mangajanai_model": null
+          "realcugan_model": null
         },
         "colorizer": {
           "colorizer": "none",
@@ -84,7 +84,7 @@
           "alignment": "auto",
           "direction": "auto",
           "layout_mode": "smart_scaling",
-          "font_path": "fonts/1华康中黑体-平常对话.TTF",
+          "font_path": "fonts/Arial-Unicode-Regular.ttf",
           "font_size": null,
           "font_size_offset": 0,
           "font_size_minimum": 0,
@@ -100,6 +100,7 @@
           "disable_auto_wrap": true,
           "rtl": true,
           "no_hyphenation": false,
+          "bubble_layout_english": false,
           "auto_rotate_symbols": false,
           "center_text_in_bubble": false,
           "optimize_line_breaks": true,
@@ -107,18 +108,18 @@
           "strict_smart_scaling": true
         },
         "quota": {
-          "daily_image_limit": 100,
-          "daily_char_limit": 100000,
+          "daily_image_limit": 999999,
+          "daily_char_limit": 999999999,
           "max_concurrent_tasks": 3,
           "max_batch_size": 20,
-          "max_image_size_mb": 10,
-          "max_images_per_batch": 50
+          "max_image_size_mb": 100,
+          "max_images_per_batch": 500
         },
         "permissions": {
           "show_env_editor": true,
-          "allow_server_keys": false,
+          "allow_server_keys": true,
           "require_user_keys": false,
-          "save_user_keys_to_server": false,
+          "save_user_keys_to_server": true,
           "can_upload_fonts": true,
           "can_delete_fonts": true,
           "can_upload_prompts": true,
@@ -127,7 +128,7 @@
           "can_use_api": true,
           "can_export_text": true,
           "can_view_history": true,
-          "can_view_logs": false
+          "can_view_logs": true
         }
       },
       "allowed_translators": [

@@ -17,6 +17,8 @@ try:
 except ImportError:
     pass
 
+import faulthandler
+faulthandler.enable()
 import logging
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -81,10 +83,12 @@ from manga_translator.server.routes import (
     quota_router,
     resources_router,
     sessions_router,
+    tasks_router,
     translation_router,
     users_router,
     web_router,
 )
+from manga_translator.server.routes.cbz import router as cbz_router
 
 logger = logging.getLogger('manga_translator.server')
 
@@ -249,13 +253,134 @@ async def shutdown_event():
     logger.info("Server shutdown completed")
 
 # Configure middleware
+# CORS 配置：allow_origins=["*"] + allow_credentials=True 会被浏览器拒绝，
+# 且语义上不安全。改为：默认允许所有来源但不带凭据（用 X-Session-Token 头认证，不依赖 cookie）。
+# 如需跨域带 cookie，请通过环境变量 MT_CORS_ORIGINS 显式指定可信来源列表。
+_cors_origins_env = os.getenv('MT_CORS_ORIGINS', '')
+if _cors_origins_env:
+    _cors_origins = [o.strip() for o in _cors_origins_env.split(',') if o.strip()]
+    _cors_allow_credentials = True
+else:
+    _cors_origins = ['*']
+    _cors_allow_credentials = False
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ===== 全局认证 middleware =====
+# 防止新增路由时漏写 Depends(require_auth) 导致端点完全开放（如 /tasks /cbz /config）
+# 白名单内的路径无需认证，其余路径必须携带有效的 X-Session-Token
+_PUBLIC_PATH_PREFIXES = (
+    "/auth/login",
+    "/auth/setup",
+    "/auth/register",
+    "/auth/check",         # 会话检查（前端判断登录态，无 token 时返回 valid:false）
+    "/auth/check-setup",
+    "/auth/status",        # 认证状态（判断是否需要初始设置）
+    "/auth/validate",
+    "/health",
+    "/i18n/",
+    "/web/",            # Web 前端静态资源
+    "/static/",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+    "/favicon.ico",
+    "/admin",           # 管理后台页面（HTML，认证由前端 JS 调用 /auth/check 处理）
+    "/api",             # API 信息端点
+    "/user/login",      # 用户模式登录
+)
+
+# 需要精确匹配的路径（"/" 作为前缀会匹配所有路径，必须精确匹配）
+_PUBLIC_EXACT_PATHS = frozenset({"/"})
+
+
+class GlobalAuthMiddleware:
+    """纯 ASGI 认证中间件（避免 BaseHTTPMiddleware 在 POST 请求体处理时死锁）。
+
+    非白名单路径必须携带有效 session token。
+    已有的 Depends(require_auth) 仍会按需做更细粒度的权限校验（如 require_admin），
+    此 middleware 只负责兜底，避免漏写 Depends 的路由完全开放。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        # 白名单放行（精确匹配 + 前缀匹配）
+        if path in _PUBLIC_EXACT_PATHS or any(path == p or path.startswith(p) for p in _PUBLIC_PATH_PREFIXES):
+            await self.app(scope, receive, send)
+            return
+
+        # 从 headers 中读取 X-Session-Token
+        headers = dict(scope.get("headers", []))
+        session_token = headers.get(b"x-session-token", b"").decode("latin-1")
+
+        if not session_token:
+            # 尝试从 cookie 读取
+            cookie_header = headers.get(b"cookie", b"").decode("latin-1")
+            if cookie_header:
+                for part in cookie_header.split(";"):
+                    part = part.strip()
+                    if part.startswith("session_token="):
+                        session_token = part[len("session_token="):]
+                        break
+
+        if not session_token:
+            await _send_json_response(send, 401, {"error": {"code": "NO_TOKEN", "message": "未提供会话令牌，请先登录"}})
+            return
+
+        # 验证 token（延迟导入避免循环依赖）
+        try:
+            from manga_translator.server.core.middleware import get_services
+            _, session_service, _ = get_services()
+            session = session_service.verify_token(session_token)
+            if not session:
+                await _send_json_response(send, 401, {"error": {"code": "INVALID_TOKEN", "message": "会话令牌无效或已过期，请重新登录"}})
+                return
+        except RuntimeError:
+            # 服务尚未初始化（启动早期），放行让 Depends 或下游处理
+            await self.app(scope, receive, send)
+            return
+        except Exception as e:
+            # 认证服务异常时放行，让 Depends(require_auth) 兜底
+            logging.getLogger(__name__).warning(f"global_auth_middleware: token validation error: {e}")
+            await self.app(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+async def _send_json_response(send, status_code, content):
+    """纯 ASGI JSON 响应辅助函数"""
+    body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": status_code,
+        "headers": [
+            [b"content-type", b"application/json; charset=utf-8"],
+            [b"content-length", str(len(body)).encode("latin-1")],
+        ],
+    })
+    await send({
+        "type": "http.response.body",
+        "body": body,
+    })
+
+
+# 注册纯 ASGI 中间件（避免 BaseHTTPMiddleware 的 POST 请求体死锁问题）
+app.add_middleware(GlobalAuthMiddleware)
 
 # Add validation error handler
 @app.exception_handler(RequestValidationError)
@@ -314,6 +439,8 @@ app.include_router(groups_router)
 app.include_router(resources_router)
 app.include_router(history_router)
 app.include_router(quota_router)
+app.include_router(tasks_router)
+app.include_router(cbz_router)
 app.include_router(config_management_router)
 app.include_router(logs_router)
 

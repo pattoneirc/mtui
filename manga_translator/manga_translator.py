@@ -4576,13 +4576,13 @@ class MangaTranslator:
                     
                     # 进行批次级别的目标语言检查
                     batch_lang_check_result = True
-                    if all_batch_regions and len(all_batch_regions) > 10:
+                    if all_batch_regions:
                         sample_config = batch[0][1]
                         logger.info(f"Starting batch-level target language check with {len(all_batch_regions)} regions...")
                         batch_lang_check_result = await self._check_target_language_ratio(
                             all_batch_regions,
                             sample_config.translator.target_lang,
-                            min_ratio=0.5
+                            min_ratio=sample_config.translator.post_check_target_lang_threshold
                         )
                         
                         if not batch_lang_check_result:
@@ -4630,7 +4630,7 @@ class MangaTranslator:
                                         batch_lang_check_result = await self._check_target_language_ratio(
                                             all_batch_regions,
                                             sample_config.translator.target_lang,
-                                            min_ratio=0.5
+                                            min_ratio=sample_config.translator.post_check_target_lang_threshold
                                         )
                                         
                                         if batch_lang_check_result:
@@ -4778,7 +4778,7 @@ class MangaTranslator:
                     page_lang_check_result = await self._check_target_language_ratio(
                         ctx.text_regions,
                         config.translator.target_lang,
-                        min_ratio=0.3  # 对单页使用更宽松的阈值
+                        min_ratio=config.translator.post_check_target_lang_threshold
                     )
                     
                     if not page_lang_check_result:
@@ -4811,7 +4811,7 @@ class MangaTranslator:
                                     page_lang_check_result = await self._check_target_language_ratio(
                                         ctx.text_regions,
                                         config.translator.target_lang,
-                                        min_ratio=0.3
+                                        min_ratio=config.translator.post_check_target_lang_threshold
                                     )
                                     
                                     if page_lang_check_result:
@@ -5392,13 +5392,12 @@ class MangaTranslator:
         Args:
             text_regions: 文本区域列表
             target_lang: 目标语言代码
-            min_ratio: 最小目标语言占比（此参数在新逻辑中不使用，保留为兼容性）
+            min_ratio: 最小目标语言占比（来自 config.translator.post_check_target_lang_threshold）
             
         Returns:
             bool: True表示通过检查，False表示未通过
         """
-        if not text_regions or len(text_regions) <= 10:
-            # 如果区域数量不超过10个，跳过此检查
+        if not text_regions:
             return True
             
         # 合并所有翻译文本
@@ -5414,31 +5413,58 @@ class MangaTranslator:
             
         # 将所有翻译合并为一个文本进行检测
         merged_text = ''.join(all_translations)
+        # 合并文本过短时 py3langid 误判率高，跳过检查（替代原 ≤10 区域门槛）
+        if len(merged_text) < 20:
+            logger.debug(f'Skip language ratio check: merged text too short ({len(merged_text)} chars)')
+            return True
         
         # logger.info(f'Target language check - Merged text preview (first 200 chars): "{merged_text[:200]}"')
         # logger.info(f'Target language check - Total merged text length: {len(merged_text)} characters')
         # logger.info(f'Target language check - Number of regions: {len(all_translations)}')
         
-        # 使用py3langid进行语言检测
-        try:
-            detected_lang, confidence = langid.classify(merged_text)
-            detected_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
-            if detected_language != 'UNKNOWN':
-                detected_language = detected_language.upper()
-            
-            # logger.info(f'Target language check - py3langid result: "{detected_lang}" -> "{detected_language}" (confidence: {confidence:.3f})')
-        except Exception as e:
-            logger.debug(f'py3langid failed for merged text: {e}')
-            detected_language = 'UNKNOWN'
-        
-        # 检查检测出的语言是否为目标语言
-        is_target_lang = (detected_language == target_lang.upper())
-        
-        # logger.info(f'Target language check: Detected language "{detected_language}" using py3langid (confidence: {confidence:.3f})')
-        # logger.info(f'Target language check: Target is "{target_lang.upper()}"')
-        # logger.info(f'Target language check result: {"PASSED" if is_target_lang else "FAILED"}')
-        
-        return is_target_lang
+        # 逐条检测译文语言，统计目标语言占比（合并文本作为退化兜底）
+        # 本地小模型常见问题：把源文原样吐回或翻成英文 → 占比骤降，触发重试
+        target_upper = target_lang.upper()
+        matching = 0
+        total = 0
+        for t in all_translations:
+            # 单条过短时 langid 不可靠，跳过该条；只统计足够长的条目
+            if len(t) < 3:
+                continue
+            try:
+                detected_lang, _ = langid.classify(t)
+                detected_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
+                if detected_language != 'UNKNOWN':
+                    detected_language = detected_language.upper()
+                total += 1
+                if detected_language == target_upper:
+                    matching += 1
+            except Exception:
+                continue
+
+        # 所有单条都太短时，退化到合并文本检测
+        if total == 0:
+            try:
+                detected_lang, _ = langid.classify(merged_text)
+                detected_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
+                if detected_language != 'UNKNOWN':
+                    detected_language = detected_language.upper()
+                ratio = 1.0 if detected_language == target_upper else 0.0
+            except Exception as e:
+                logger.debug(f'py3langid failed for merged text: {e}')
+                return True
+        else:
+            ratio = matching / total
+
+        passed = ratio >= min_ratio
+        if not passed:
+            logger.warning(
+                f'Target language ratio check failed: {matching}/{total} regions detected as {target_upper} '
+                f'(ratio={ratio:.2f}, threshold={min_ratio})'
+            )
+        else:
+            logger.debug(f'Target language ratio check passed: {matching}/{total} (ratio={ratio:.2f})')
+        return passed
 
     async def _validate_translation(self, original_text: str, translation: str, target_lang: str, config, ctx: Context = None, silent: bool = False, page_lang_check_result: bool = None) -> bool:
         """
@@ -5455,12 +5481,12 @@ class MangaTranslator:
             return True
         
         # 1. 目标语言比例检查（页面级别）
-        if page_lang_check_result is None and ctx and ctx.text_regions and len(ctx.text_regions) > 10:
+        if page_lang_check_result is None and ctx and ctx.text_regions:
             # 进行页面级目标语言检查
             page_lang_check_result = await self._check_target_language_ratio(
                 ctx.text_regions,
                 target_lang,
-                min_ratio=0.5
+                min_ratio=config.translator.post_check_target_lang_threshold
             )
             
         # 如果页面级检查失败，直接返回失败

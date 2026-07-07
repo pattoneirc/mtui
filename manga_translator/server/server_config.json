@@ -16,12 +16,15 @@
     "no_text_lang_skip": false,
     "gpt_config": "examples/gpt_config-example.yaml",
     "high_quality_prompt_path": "dict/prompt_example.yaml",
-    "max_requests_per_minute": 0
+    "max_requests_per_minute": 0,
+    "context_size": 3,
+    "extract_glossary": false,
+    "post_check_target_lang_threshold": 0.5
   },
   "ocr": {
     "use_mocr_merge": false,
     "ocr": "48px",
-    "use_hybrid_ocr": false,
+    "use_hybrid_ocr": true,
     "secondary_ocr": "mocr",
     "min_text_length": 0,
     "ignore_bubble": 0,
@@ -53,7 +56,7 @@
   "inpainter": {
     "inpainter": "lama_large",
     "inpainting_size": 2048,
-    "inpainting_precision": "fp32"
+    "inpainting_precision": "bf16"
   },
   "render": {
     "renderer": "default",
@@ -108,8 +111,8 @@
     "translate_json_only": false,
     "template": false,
     "save_quality": 100,
-    "batch_size": 3,
-    "batch_concurrent": false,
+    "batch_size": 5,
+    "batch_concurrent": true,
     "generate_and_export": false,
     "colorize_only": false,
     "upscale_only": false,

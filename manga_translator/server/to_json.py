@@ -44,6 +44,10 @@ class Translation(BaseModel):
     default_stroke_width: float
     adjust_bg_color: bool
     prob: float
+    x: float | None = None
+    y: float | None = None
+    width: float | None = None
+    height: float | None = None
 
     def to_bytes(self):
         coords_bytes = struct.pack('4i', self.minX, self.minY, self.maxX, self.maxY)

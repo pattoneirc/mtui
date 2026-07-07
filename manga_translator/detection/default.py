@@ -249,7 +249,7 @@ class DefaultDetector(OfflineDetector):
             try:
                 import torch
                 if torch.cuda.is_available():
-                    pass
+                    torch.cuda.empty_cache()
             except Exception:
                 pass
         

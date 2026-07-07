@@ -24,6 +24,7 @@ from manga_translator.server.routes.config_management import (
     router as config_management_router,
 )
 from manga_translator.server.routes.logs import logs_router
+from manga_translator.server.routes.tasks import router as tasks_router
 
 # Import sessions router
 from manga_translator.server.routes.sessions import router as sessions_router
@@ -48,4 +49,5 @@ __all__ = [
     'config_management_router',
     'logs_router',
     'sessions_router',
+    'tasks_router',
 ]

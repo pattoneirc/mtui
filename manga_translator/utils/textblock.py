@@ -346,6 +346,18 @@ class TextBlock(object):
             except Exception:
                 pass
 
+        # Compute bounding box from unrotated polygon lines
+        all_xs = []
+        all_ys = []
+        for line_poly in new_lines:
+            for x, y in line_poly:
+                all_xs.append(x)
+                all_ys.append(y)
+        bbox_x = min(all_xs) if all_xs else 0.0
+        bbox_y = min(all_ys) if all_ys else 0.0
+        bbox_w = max(all_xs) - bbox_x if all_xs else 0.0
+        bbox_h = max(all_ys) - bbox_y if all_ys else 0.0
+
         result = {
             'lines': new_lines,
             'center': [float(center_x), float(center_y)],
@@ -362,9 +374,15 @@ class TextBlock(object):
             'source_lang': self.source_lang,
             'line_spacing': self.line_spacing,
             'letter_spacing': self.letter_spacing,
-            'stroke_width': self.default_stroke_width,  # 统一使用 stroke_width（后端加载时会转换为 default_stroke_width）
+            'stroke_width': self.default_stroke_width,
+            'default_stroke_width': self.default_stroke_width,
+            'adjust_bg_color': self.adjust_bg_color,
             'prob': self.prob,
             'font_path': getattr(self, 'font_path', ''),  # 区域特定字体路径（空字符串=使用全局默认字体）
+            'x': bbox_x,
+            'y': bbox_y,
+            'width': bbox_w,
+            'height': bbox_h,
         }
         result.update(render_box_extra)
         return result

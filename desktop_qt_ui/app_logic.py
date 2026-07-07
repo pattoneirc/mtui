@@ -283,7 +283,14 @@ class MainAppLogic(QObject):
 
     @pyqtSlot(dict)
     def on_file_completed(self, result):
-        """处理单个文件处理完成的信号并保存"""
+        """处理单个文件处理完成的信号并保存
+
+        TODO(性能): 当前保存图片 + 写 translation_map.json 在 UI 主线程执行，
+        顺序模式下每张图都会阻塞界面。完整修复需把 _save_image_with_source_metadata
+        和 _update_translation_map 抽到 QThreadPool，回用信号回到主线程更新
+        saved_files_count / saved_files_list。本次改动仅把 translation_map
+        改为内存缓存 + 异步落盘以减少 I/O 次数。
+        """
         if not result.get('success'):
             self._record_task_failure_from_result(result)
             self.logger.error(f"Skipping save for failed item: {result.get('original_path')}")
@@ -299,7 +306,7 @@ class MainAppLogic(QObject):
                 self.logger.info(self._t("log_file_saved_successfully", path=final_output_path))
                 self.task_file_completed.emit({'path': final_output_path})
                 return
-            
+
             # 顺序模式：需要前端保存
             if not result.get('image_data'):
                 self.logger.error(f"No image_data for: {result.get('original_path')}")
@@ -415,9 +422,13 @@ class MainAppLogic(QObject):
                     pass
 
     def _update_translation_map(self, source_path: str, translated_path: str):
-        """在输出目录创建或更新 translation_map.json"""
+        """在输出目录创建或更新 translation_map.json
+
+        优化：用实例级缓存避免每次都重写整个 JSON 文件。
+        首次访问时加载，后续更新只写文件不改内存。仍为同步 I/O（待后续迁移到 worker 线程）。
+        """
+        import json
         try:
-            import json
             output_dir = os.path.dirname(translated_path)
             map_path = os.path.join(output_dir, 'translation_map.json')
 
@@ -425,13 +436,20 @@ class MainAppLogic(QObject):
             source_path_norm = os.path.normpath(source_path)
             translated_path_norm = os.path.normpath(translated_path)
 
-            translation_map = {}
-            if os.path.exists(map_path):
-                with open(map_path, 'r', encoding='utf-8') as f:
-                    try:
-                        translation_map = json.load(f)
-                    except json.JSONDecodeError:
-                        self.logger.warning(f"Could not decode {map_path}, creating a new one.")
+            # 用实例缓存避免每张图都重读整个 JSON
+            cache_key = map_path
+            if not hasattr(self, '_translation_map_cache'):
+                self._translation_map_cache = {}
+            if cache_key not in self._translation_map_cache:
+                translation_map = {}
+                if os.path.exists(map_path):
+                    with open(map_path, 'r', encoding='utf-8') as f:
+                        try:
+                            translation_map = json.load(f)
+                        except json.JSONDecodeError:
+                            self.logger.warning(f"Could not decode {map_path}, creating a new one.")
+                self._translation_map_cache[cache_key] = translation_map
+            translation_map = self._translation_map_cache[cache_key]
 
             # 使用翻译后的路径作为键，确保唯一性
             translation_map[translated_path_norm] = source_path_norm

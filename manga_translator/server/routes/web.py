@@ -91,8 +91,10 @@ async def user_login(req: Request, password: str = Form(...)):
             headers={"Retry-After": str(retry_after)},
         )
     
-    # Verify password
-    if password == user_access.get('user_password', ''):
+    # Verify password（用 hmac.compare_digest 防 timing attack）
+    import hmac as _hmac
+    stored_password = user_access.get('user_password', '')
+    if _hmac.compare_digest(password, stored_password):
         _user_login_rate_limiter.reset(rate_limit_key)
         return {"success": True, "message": "Login successful"}
 

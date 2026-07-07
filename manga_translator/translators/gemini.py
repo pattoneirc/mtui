@@ -402,7 +402,7 @@ class GeminiTranslator(CommonTranslator):
                 finish_reason = diagnostics.get('finish_reason')
                 finish_reason_str = diagnostics.get('finish_reason_str') or ""
                 if finish_reason and "STOP" not in finish_reason_str.upper():  # 不是成功
-                    attempt += 1
+                    # attempt 已在 while 开头自增，此处不再重复自增（避免双倍计数）
                     log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                     self.logger.warning(f"Gemini API失败 ({log_attempt}): {diagnostics_text}")
                     if gemini_diagnostics_indicate_safety(diagnostics) and not should_retry_without_safety:
@@ -527,7 +527,7 @@ class GeminiTranslator(CommonTranslator):
                     await self._sleep_with_cancel_polling(1)
                     continue
                 
-                attempt += 1
+                # attempt 已在 while 开头自增
                 log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                 self.logger.warning(f"Gemini翻译出错 ({log_attempt}): {e}")
 

@@ -270,7 +270,13 @@ async def image_form(req: Request, image: UploadFile = File(...), config: str = 
             raise HTTPException(500, detail="Translation failed: no result image generated")
 
         img_byte_arr = io.BytesIO()
-        ctx.result.save(img_byte_arr, format="PNG")
+        try:
+            ctx.result.save(img_byte_arr, format="PNG")
+        except ValueError:
+            result_copy = ctx.result.copy()
+            ctx.result.close()
+            ctx.result = result_copy
+            result_copy.save(img_byte_arr, format="PNG")
         img_byte_arr.seek(0)
 
         return StreamingResponse(img_byte_arr, media_type="image/png")

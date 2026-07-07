@@ -42,6 +42,25 @@ def normalize_server_resource_path(path: str) -> str:
     return normalized
 
 
+def is_path_within_user_resources(path: str) -> bool:
+    """校验给定路径（规范化后）是否落在 USER_RESOURCES_DIR 之下。
+
+    防止路径遍历攻击：用户传入包含 ../ 的路径会被拒绝。
+    用 os.path.realpath 解析符号链接与相对段，再与 USER_RESOURCES_DIR 比较。
+    """
+    if not path:
+        return False
+    try:
+        target = Path(path).resolve()
+    except (OSError, ValueError):
+        return False
+    try:
+        target.relative_to(USER_RESOURCES_DIR.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def ensure_server_data_layout(logger: logging.Logger | None = None) -> None:
     target_logger = logger or logging.getLogger("manga_translator.server")
 

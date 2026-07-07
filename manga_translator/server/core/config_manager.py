@@ -130,6 +130,24 @@ AVAILABLE_WORKFLOWS = [
     'inpaint',
 ]
 
+SERVER_REQUEST_DEFAULT_RETRY_ATTEMPTS = 3
+
+
+def _apply_request_defaults(config_dict: dict) -> dict:
+    """Apply safe defaults for partial API clients.
+
+    Web/mobile clients often send only the fields they override. Keep an
+    explicit cli.attempts=-1 intact, but avoid inheriting Config's infinite
+    retry default when the field is omitted.
+    """
+    if not isinstance(config_dict, dict):
+        return config_dict
+
+    cli_config = config_dict.setdefault('cli', {})
+    if isinstance(cli_config, dict) and 'attempts' not in cli_config:
+        cli_config['attempts'] = SERVER_REQUEST_DEFAULT_RETRY_ATTEMPTS
+    return config_dict
+
 
 def load_admin_settings() -> dict:
     """从文件加载管理员配置"""
@@ -223,12 +241,14 @@ def load_default_config() -> Config:
     config_dict = load_default_config_dict()
     if config_dict:
         try:
+            config_dict = _apply_request_defaults(config_dict)
             config = Config.model_validate(config_dict)
             return config
         except Exception as e:
             print(f"[WARNING] Failed to parse config: {e}")
-            return Config()
-    return Config()
+    config = Config()
+    config.cli.attempts = SERVER_REQUEST_DEFAULT_RETRY_ATTEMPTS
+    return config
 
 
 def parse_config(config_str: str) -> Config:
@@ -237,7 +257,9 @@ def parse_config(config_str: str) -> Config:
         print("[INFO] No config provided, using default config from examples/config.json")
         return load_default_config()
     else:
-        config = Config.parse_raw(config_str)
+        config_dict = migrate_legacy_custom_api_params_config(json.loads(config_str))
+        config_dict = _apply_request_defaults(config_dict)
+        config = Config.model_validate(config_dict)
         # Config 现在有 cli 属性，cli.attempts 会自动存储
         return config
 

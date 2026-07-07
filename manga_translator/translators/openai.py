@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 import re
 
 # import json
@@ -15,6 +16,7 @@ from .common import (
     validate_openai_response,
 )
 from .keys import OPENAI_API_KEY
+from ..utils.retry import is_retryable_api_error
 
 # 浏览器风格的请求头，避免被 CF 拦截
 # 注意：移除 Accept-Encoding 让 httpx 自动处理，避免压缩响应导致的 UTF-8 解码错误
@@ -176,6 +178,19 @@ class OpenAITranslator(CommonTranslator):
     def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统提示词"""
         return self._build_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
+
+    def _should_rebuild_client(self, error: Exception = None) -> bool:
+        """仅在疑似网络/TLS 层错误时重建客户端；质量校验失败不重建以节省开销。"""
+        if error is None:
+            return False
+        return is_retryable_api_error(error)
+
+    async def _retry_backoff_sleep(self, attempt: int, reason: str = ""):
+        """指数退避 + 抖动，替代固定 sleep(2)。本地模型偶发超时也能更友好地恢复。"""
+        delay = min(2 ** attempt * 0.5, 30.0) + random.uniform(0, 1.0)
+        suffix = f" - {reason}" if reason else ""
+        self.logger.info(f"退避等待 {delay:.2f}s 后重试 (attempt={attempt}){suffix}")
+        await self._sleep_with_cancel_polling(delay)
 
     async def _translate_batch(self, texts: List[str], source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, ctx: Any = None, split_level: int = 0) -> List[str]:
         """批量翻译方法（纯文本）"""
@@ -374,10 +389,8 @@ class OpenAITranslator(CommonTranslator):
                         if not is_infinite and attempt >= max_retries:
                             raise Exception(f"Translation count mismatch after {max_retries} attempts: expected {len(texts)}, got {len(translations)}")
 
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
+                        # 质量校验失败：无需重建客户端，仅退避后重试
+                        await self._retry_backoff_sleep(attempt, "count mismatch")
                         continue
 
                     # 质量验证：检查空翻译、合并翻译、可疑符号等
@@ -394,10 +407,8 @@ class OpenAITranslator(CommonTranslator):
                         if not is_infinite and attempt >= max_retries:
                             raise Exception(f"Quality check failed after {max_retries} attempts: {error_msg}")
 
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
+                        # 质量校验失败：无需重建客户端，仅退避后重试
+                        await self._retry_backoff_sleep(attempt, f"quality check: {error_msg}")
                         continue
 
                     self._emit_final_translation_results(texts, translations)
@@ -422,10 +433,8 @@ class OpenAITranslator(CommonTranslator):
                                 tolerance=max(1, len(texts) // 10)
                             )
                         
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
+                        # 质量校验失败：无需重建客户端，仅退避后重试
+                        await self._retry_backoff_sleep(attempt, "BR markers missing")
                         continue
 
                     return translations[:len(texts)]
@@ -459,26 +468,30 @@ class OpenAITranslator(CommonTranslator):
                 if not is_infinite and attempt >= max_retries:
                     self.logger.error("OpenAI翻译在多次重试后仍然失败。即将终止程序。")
                     raise last_exception
-                
-                # 重试前断开连接，重建客户端
-                self.logger.info("重试前断开旧连接，重建客户端...")
-                self._setup_client(force_recreate=True)
-                await self._sleep_with_cancel_polling(1)
+
+                # finish_reason 类问题（截断/空内容/内容过滤等）属模型行为，重建客户端无益，仅退避
+                await self._retry_backoff_sleep(attempt, f"finish_reason={finish_reason}")
 
             except Exception as e:
                 attempt += 1
                 log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                 last_exception = e
                 self.logger.warning(f"OpenAI翻译出错 ({log_attempt}): {e}")
-                
+
+                # 不可重试错误（401/403/422 等）直接抛出，不再浪费重试名额
+                if not is_retryable_api_error(e):
+                    self.logger.error(f"OpenAI翻译遇到不可重试错误，终止重试: {e}")
+                    raise
+
                 if not is_infinite and attempt >= max_retries:
                     self.logger.error("OpenAI翻译在多次重试后仍然失败。即将终止程序。")
                     raise last_exception
-                
-                # 重试前断开连接，重建客户端
-                self.logger.info("重试前断开旧连接，重建客户端...")
-                self._setup_client(force_recreate=True)
-                await self._sleep_with_cancel_polling(1)
+
+                # 仅网络层错误才重建客户端（本地 LMStudio 无 TLS 指纹问题，重建成本更高）
+                if self._should_rebuild_client(e):
+                    self.logger.info("检测到网络层错误，重建客户端...")
+                    self._setup_client(force_recreate=True)
+                await self._retry_backoff_sleep(attempt, str(e))
 
         # 只有在所有重试都失败后才会执行到这里
         raise last_exception if last_exception else Exception("OpenAI translation failed after all retries")

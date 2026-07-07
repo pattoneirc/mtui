@@ -7,10 +7,22 @@ import numpy as np
 import tqdm
 from PIL import Image, ImageOps
 
-# 解除 PIL 图片大小限制（防止 DecompressionBombWarning）
-# 可通过环境变量 PIL_MAX_IMAGE_PIXELS 自定义，设为 0 表示无限制
-_max_pixels = os.environ.get('PIL_MAX_IMAGE_PIXELS', '0')
-Image.MAX_IMAGE_PIXELS = int(_max_pixels) if _max_pixels != '0' else None
+# PIL DecompressionBomb 防护：
+# 默认保留 PIL 内置上限（约 89478485 像素，相当于 8K×8K），避免恶意超大图直接撑爆内存。
+# 如需处理超大图（如双页拼接的高分辨率扫描），可通过环境变量 PIL_MAX_IMAGE_PIXELS 调高：
+#   - 设为正整数：使用该值作为上限
+#   - 设为 0：完全关闭防护（不推荐，仅在受信任输入时使用）
+_max_pixels_env = os.environ.get('PIL_MAX_IMAGE_PIXELS', '')
+if _max_pixels_env == '':
+    # 未设置环境变量，保留 PIL 默认值（不修改 Image.MAX_IMAGE_PIXELS）
+    pass
+elif _max_pixels_env == '0':
+    Image.MAX_IMAGE_PIXELS = None  # 关闭防护
+else:
+    try:
+        Image.MAX_IMAGE_PIXELS = int(_max_pixels_env)
+    except ValueError:
+        pass  # 非法值忽略，保留默认
 
 # 注册 HEIC/HEIF 格式支持（iPhone 默认图片格式）
 try:

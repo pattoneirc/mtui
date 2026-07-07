@@ -677,12 +677,14 @@ def photoshop_export(output_file: str, ctx: Context, default_font: str = None, i
         logger.warning("提示: 请在配置中使用 'psd_font' 参数指定字体名称，而不是文件路径")
         default_font = font_basename
     
-    # 创建临时文件（只用于修复图和遮罩）
+    # 创建临时文件（用 UUID 后缀避免并发实例互相覆盖）
+    import uuid as _uuid
     temp_dir = tempfile.gettempdir()
-    inpainted_file = os.path.join(temp_dir, ".ps_inpainted.png")
-    mask_file = os.path.join(temp_dir, ".ps_mask.png")
-    jsx_file = os.path.join(temp_dir, ".ps_script.jsx")
-    error_file = os.path.join(temp_dir, ".ps_error.txt")
+    _uid = _uuid.uuid4().hex[:8]
+    inpainted_file = os.path.join(temp_dir, f".ps_inpainted_{_uid}.png")
+    mask_file = os.path.join(temp_dir, f".ps_mask_{_uid}.png")
+    jsx_file = os.path.join(temp_dir, f".ps_script_{_uid}.jsx")
+    error_file = os.path.join(temp_dir, f".ps_error_{_uid}.txt")
     
     # 清理旧的错误文件
     if os.path.exists(error_file):
@@ -692,6 +694,7 @@ def photoshop_export(output_file: str, ctx: Context, default_font: str = None, i
             pass
     
     try:
+        process = None  # 提前初始化，确保 finally 能安全引用
         # PSD底图优先使用 editor_base，保持与编辑器中的“原图层”一致
         if not image_path or not os.path.exists(image_path):
             raise ValueError(f"原图路径无效或文件不存在: {image_path}")
@@ -860,8 +863,15 @@ def photoshop_export(output_file: str, ctx: Context, default_font: str = None, i
                 raise RuntimeError(f"PSD 文件生成失败: {output_file}")
         
     finally:
+        # 确保 Photoshop 进程被终止，避免残留
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except Exception as e:
+                logger.warning(f"终止 Photoshop 进程失败: {e}")
         # 清理临时文件
-        for temp_file in [inpainted_file, mask_file, error_file]:
+        for temp_file in [inpainted_file, mask_file, error_file, jsx_file]:
             if os.path.exists(temp_file):
                 try:
                     os.unlink(temp_file)

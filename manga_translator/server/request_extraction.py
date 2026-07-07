@@ -382,9 +382,9 @@ async def get_ctx(req: Request, config: Config, image: str|bytes, workflow: str 
         return ctx
     
     finally:
-        # 关闭输入图片
         try:
-            pil_image.close()
+            if pil_image is not None and (not hasattr(ctx, 'result') or ctx.result is None or ctx.result is not pil_image):
+                pil_image.close()
         except Exception:
             pass
         

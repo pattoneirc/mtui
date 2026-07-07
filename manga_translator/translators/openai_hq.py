@@ -2,13 +2,15 @@ import asyncio
 import base64
 import logging
 import os
+import random
 import re
 from io import BytesIO
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import openai
 from PIL import Image
 
+from ..utils.retry import is_retryable_api_error
 from .common import (
     VALID_LANGUAGES,
     AsyncOpenAICurlCffi,
@@ -222,14 +224,214 @@ class OpenAIHighQualityTranslator(CommonTranslator):
             except Exception:
                 pass  # 忽略所有清理错误
 
+    def _should_rebuild_client(self, error: Exception = None) -> bool:
+        """仅在疑似网络/TLS 层错误时重建客户端；质量校验失败不重建以节省开销。
+        本地 LMStudio 模型无 TLS 指纹问题，count mismatch 等质量失败无需重建 curl_cffi 会话。
+        """
+        if error is None:
+            return False
+        return is_retryable_api_error(error)
+
+    async def _retry_backoff_sleep(self, attempt: int, reason: str = ""):
+        """指数退避 + 抖动，替代固定 sleep(2)。本地模型偶发超时也能更友好地恢复。"""
+        delay = min(2 ** attempt * 0.5, 30.0) + random.uniform(0, 1.0)
+        suffix = f" - {reason}" if reason else ""
+        self.logger.info(f"退避等待 {delay:.2f}s 后重试 (attempt={attempt}){suffix}")
+        await self._sleep_with_cancel_polling(delay)
+
 
     def _build_user_prompt(self, batch_data: List[Dict], ctx: Any, retry_attempt: int = 0, retry_reason: str = "") -> str:
         """构建用户提示词（高质量版）- 使用统一方法，只包含当前待翻译文本"""
         return self._build_user_prompt_for_hq(batch_data, ctx, "", retry_attempt=retry_attempt, retry_reason=retry_reason)
+
+    def _build_text_only_batch_data(self, texts: List[str]) -> List[Dict]:
+        """Build a small text-only batch for retry fallback."""
+        return [{
+            'original_texts': texts,
+            'text_regions': [],
+            'text_order': list(range(1, len(texts) + 1)),
+        }]
     
     def _get_system_prompt(self, source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, retry_attempt: int = 0, retry_reason: str = "", extract_glossary: bool = False) -> str:
         """获取完整的系统提示词（包含断句提示词、自定义提示词和基础系统提示词）"""
         return self._build_system_prompt(source_lang, target_lang, custom_prompt_json=custom_prompt_json, line_break_prompt_json=line_break_prompt_json, retry_attempt=retry_attempt, retry_reason=retry_reason, extract_glossary=extract_glossary)
+
+    def _build_original_id_list(self, batch_data: List[Dict]) -> List[int]:
+        """根据 batch_data 重建原文本的 id 列表（与 _build_unified_user_prompt 的编号逻辑一致）。"""
+        original_ids = []
+        text_index = 1
+        for data in batch_data:
+            original_texts = data.get('original_texts', [])
+            text_order = data.get('text_order', [])
+            for region_idx, text in enumerate(original_texts):
+                if text is None:
+                    continue
+                item_id = text_order[region_idx] if region_idx < len(text_order) else text_index
+                original_ids.append(item_id)
+                text_index += 1
+        return original_ids
+
+    async def _incremental_repair_missing(
+        self,
+        texts: List[str],
+        batch_data: List[Dict],
+        id_to_translation: dict,
+        source_lang: str,
+        target_lang: str,
+        custom_prompt_json: Dict[str, Any],
+        line_break_prompt_json: Dict[str, Any],
+        ctx: Any,
+        split_level: int,
+    ) -> Optional[List[str]]:
+        """增量补翻缺失项。
+
+        当 count mismatch 且模型返回了 id 时，通过 id 对齐找出已翻译和缺失的项，
+        只对缺失项发起补翻请求，再合并回完整结果。
+
+        Returns:
+            完整的 translations list（长度等于 len(texts)）；不适用或失败返回 None。
+        """
+        if not id_to_translation or not texts:
+            return None
+        if split_level >= 2:  # 防止无限递归
+            self.logger.warning(f"增量补翻深度超限 (split_level={split_level})，放弃")
+            return None
+
+        original_ids = self._build_original_id_list(batch_data)
+        if len(original_ids) != len(texts):
+            # batch_data 与 texts 不对齐，无法可靠匹配，放弃
+            self.logger.warning(
+                f"增量补翻：original_ids({len(original_ids)}) 与 texts({len(texts)}) 数量不一致，放弃"
+            )
+            return None
+
+        # 找出缺失的项
+        missing_texts = []
+        for i, oid in enumerate(original_ids):
+            if str(oid) not in id_to_translation:
+                missing_texts.append(texts[i])
+
+        if not missing_texts:
+            # 没有缺失但数量不匹配，可能是模型返回了重复 id 或顺序错乱
+            # 尝试用 id_map 直接重建
+            merged = []
+            for oid in original_ids:
+                merged.append(id_to_translation.get(str(oid), ""))
+            if all(merged):
+                self.logger.info("增量补翻：通过 id 对齐重建成功（无缺失项）")
+                return merged
+            return None
+
+        if len(missing_texts) >= len(texts):
+            # 全部缺失，增量补翻无意义
+            return None
+
+        self.logger.info(
+            f"增量补翻：缺失 {len(missing_texts)}/{len(texts)} 条，只重翻缺失部分"
+        )
+
+        # 构造缺失项的 batch_data（纯文本模式，无图片）
+        missing_batch_data = [{
+            'original_texts': missing_texts,
+            'text_regions': [],
+            'text_order': list(range(1, len(missing_texts) + 1)),
+        }]
+
+        try:
+            missing_translations = await self._translate_batch_high_quality(
+                missing_texts,
+                missing_batch_data,
+                source_lang,
+                target_lang,
+                custom_prompt_json,
+                line_break_prompt_json,
+                ctx,
+                split_level + 1,
+            )
+            if len(missing_translations) != len(missing_texts):
+                self.logger.warning(
+                    f"增量补翻返回数量不匹配: 期望 {len(missing_texts)}, "
+                    f"得到 {len(missing_translations)}，放弃合并"
+                )
+                return None
+
+            # 合并：用 id_map 填充已有翻译，用 missing_translations 填充缺失
+            merged = []
+            missing_idx = 0
+            for oid in original_ids:
+                key = str(oid)
+                if key in id_to_translation:
+                    merged.append(id_to_translation[key])
+                elif missing_idx < len(missing_translations):
+                    merged.append(missing_translations[missing_idx])
+                    missing_idx += 1
+                else:
+                    merged.append("")  # 兜底空串，后续质量检查会拦截
+            self.logger.info(
+                f"增量补翻成功：从 {len(id_to_translation)} 条补齐到 {len(merged)} 条"
+            )
+            return merged
+        except Exception as e:
+            self.logger.warning(f"增量补翻请求失败: {e}")
+            return None
+
+    async def _split_retry_text_only(
+        self,
+        texts: List[str],
+        source_lang: str,
+        target_lang: str,
+        custom_prompt_json: Dict[str, Any],
+        line_break_prompt_json: Dict[str, Any],
+        ctx: Any,
+        split_level: int,
+        reason: str,
+    ) -> Optional[List[str]]:
+        """Retry a stubborn HQ batch as two text-only sub-batches.
+
+        Image prompts can make some local/OpenAI-compatible models skip or
+        merge one region repeatedly. After a couple of failed full-image
+        attempts, smaller text-only batches are usually more reliable and avoid
+        long infinite retry loops.
+        """
+        if len(texts) <= 1 or split_level >= self._MAX_SPLIT_ATTEMPTS:
+            return None
+
+        mid = len(texts) // 2
+        left_texts = texts[:mid]
+        right_texts = texts[mid:]
+        self.logger.warning(
+            f"{reason} 连续失败，拆分为纯文本小批重试: "
+            f"{len(left_texts)} + {len(right_texts)}"
+        )
+
+        left = await self._translate_batch_high_quality(
+            left_texts,
+            self._build_text_only_batch_data(left_texts),
+            source_lang,
+            target_lang,
+            custom_prompt_json,
+            line_break_prompt_json,
+            ctx,
+            split_level + 1,
+        )
+        right = await self._translate_batch_high_quality(
+            right_texts,
+            self._build_text_only_batch_data(right_texts),
+            source_lang,
+            target_lang,
+            custom_prompt_json,
+            line_break_prompt_json,
+            ctx,
+            split_level + 1,
+        )
+        merged = left + right
+        if len(merged) == len(texts):
+            return merged
+
+        self.logger.warning(
+            f"拆分重试仍数量不匹配: 期望 {len(texts)}, 得到 {len(merged)}"
+        )
+        return None
 
     async def _translate_batch_high_quality(self, texts: List[str], batch_data: List[Dict], source_lang: str, target_lang: str, custom_prompt_json: Dict[str, Any] = None, line_break_prompt_json: Dict[str, Any] = None, ctx: Any = None, split_level: int = 0) -> List[str]:
         """高质量批量翻译方法"""
@@ -441,8 +643,8 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         send_images = False
                         raise Exception("OpenAI API returned empty text")
                     
-                    # 解析翻译结果（支持提取翻译和术语）
-                    translations, new_terms = parse_hq_response(result_text)
+                    # 解析翻译结果（支持提取翻译和术语；同时获取 id→translation 映射用于增量补翻）
+                    translations, new_terms, id_to_translation = parse_hq_response(result_text, return_ids=True)
                     
                     # 处理提取到的术语
                     if extract_glossary and new_terms:
@@ -458,24 +660,50 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                     
                     # Strict validation: must match input count
                     if len(translations) != len(texts):
-                        retry_attempt += 1
-                        retry_reason = f"Translation count mismatch: expected {len(texts)}, got {len(translations)}"
-                        log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
-                        self.logger.warning(f"[{log_attempt}] {retry_reason}. Retrying...")
-                        self.logger.warning(f"Expected texts: {texts}")
-                        self.logger.warning(f"Got translations: {translations}")
-                        
-                        # 记录错误以便在达到最大尝试次数时显示
-                        last_exception = Exception(f"翻译数量不匹配: 期望 {len(texts)} 条，实际得到 {len(translations)} 条")
+                        # 优先尝试增量补翻：通过 id 对齐找出缺失项，只重翻缺失部分
+                        repaired = await self._incremental_repair_missing(
+                            texts, batch_data, id_to_translation,
+                            source_lang, target_lang,
+                            custom_prompt_json, line_break_prompt_json,
+                            ctx, split_level,
+                        )
+                        if repaired is not None and len(repaired) == len(texts):
+                            self.logger.info(
+                                f"增量补翻成功，跳过整批重试: {len(translations)} -> {len(repaired)} 条"
+                            )
+                            translations = repaired
+                            # 跳过下面的整批重试，继续走质量检查
+                        else:
+                            retry_attempt += 1
+                            retry_reason = f"Translation count mismatch: expected {len(texts)}, got {len(translations)}"
+                            log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
+                            self.logger.warning(f"[{log_attempt}] {retry_reason}. Retrying...")
+                            self.logger.warning(f"Expected texts: {texts}")
+                            self.logger.warning(f"Got translations: {translations}")
 
-                        if not is_infinite and attempt >= max_retries:
-                            raise Exception(f"Translation count mismatch after {max_retries} attempts: expected {len(texts)}, got {len(translations)}")
+                            # 记录错误以便在达到最大尝试次数时显示
+                            last_exception = Exception(f"翻译数量不匹配: 期望 {len(texts)} 条，实际得到 {len(translations)} 条")
 
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
-                        continue
+                            if retry_attempt >= self._SPLIT_THRESHOLD:
+                                split_repaired = await self._split_retry_text_only(
+                                    texts,
+                                    source_lang,
+                                    target_lang,
+                                    custom_prompt_json,
+                                    line_break_prompt_json,
+                                    ctx,
+                                    split_level,
+                                    "count mismatch",
+                                )
+                                if split_repaired is not None:
+                                    return split_repaired
+
+                            if not is_infinite and attempt >= max_retries:
+                                raise Exception(f"Translation count mismatch after {max_retries} attempts: expected {len(texts)}, got {len(translations)}")
+
+                            # count mismatch 属于模型输出质量问题，不是网络问题，无需重建客户端
+                            await self._retry_backoff_sleep(attempt, "count mismatch")
+                            continue
 
                     # 质量验证：检查空翻译、合并翻译、可疑符号等
                     is_valid, error_msg = self._validate_translation_quality(texts, translations)
@@ -484,17 +712,15 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                         retry_reason = f"Quality check failed: {error_msg}"
                         log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                         self.logger.warning(f"[{log_attempt}] {retry_reason}. Retrying...")
-                        
+
                         # 记录错误以便在达到最大尝试次数时显示
                         last_exception = Exception(f"翻译质量检查失败: {error_msg}")
 
                         if not is_infinite and attempt >= max_retries:
                             raise Exception(f"Quality check failed after {max_retries} attempts: {error_msg}")
 
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
+                        # 质量校验失败不重建客户端，仅指数退避
+                        await self._retry_backoff_sleep(attempt, f"quality check: {error_msg}")
                         continue
 
                     self._emit_final_translation_results(texts, translations)
@@ -520,18 +746,16 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                                 tolerance=max(1, len(texts) // 10)
                             )
                         
-                        # 重试前断开连接，重建客户端
-                        self.logger.info("重试前断开旧连接，重建客户端...")
-                        self._setup_client(force_recreate=True)
-                        await self._sleep_with_cancel_polling(2)
+                        # BR 标记缺失属于模型输出质量问题，不重建客户端
+                        await self._retry_backoff_sleep(attempt, "BR markers missing")
                         continue
 
                     return translations[:len(texts)]
-                
+
                 # 如果不成功，则记录原因并准备重试
-                attempt += 1
+                # attempt 已在 while 开头自增，此处不再重复自增（避免双倍计数）
                 log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
-                
+
                 # finish_reason 已在上面获取，根据不同情况处理
                 if finish_reason == 'content_filter':
                     self.logger.warning(f"OpenAI内容被安全策略拦截 ({log_attempt})。下次重试将不再发送图片")
@@ -557,11 +781,12 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                 if not is_infinite and attempt >= max_retries:
                     self.logger.error("OpenAI翻译在多次重试后仍然失败。即将终止程序。")
                     raise last_exception
-                
-                # 重试前断开连接，重建客户端
-                self.logger.info("重试前断开旧连接，重建客户端...")
-                self._setup_client(force_recreate=True)
-                await self._sleep_with_cancel_polling(1)
+
+                # finish_reason 异常可能是网络/服务端问题，条件性重建客户端 + 指数退避
+                if self._should_rebuild_client(last_exception):
+                    self.logger.info("检测到网络层错误，重建客户端...")
+                    self._setup_client(force_recreate=True)
+                await self._retry_backoff_sleep(attempt, f"finish_reason={finish_reason}")
 
             except openai.BadRequestError as e:
                 # 专门处理400错误，检查是否是多模态不支持问题
@@ -579,22 +804,23 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                     raise Exception(f"模型不支持多模态输入: {self.model}") from e
                 else:
                     # 其他400错误，正常重试
-                    attempt += 1
+                    # attempt 已在 while 开头自增
                     log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                     last_exception = e
                     self.logger.warning(f"OpenAI高质量翻译出错 ({log_attempt}): {e}")
-                    
+
                     if not is_infinite and attempt >= max_retries:
                         self.logger.error("OpenAI翻译在多次重试后仍然失败。即将终止程序。")
                         raise last_exception
-                    
-                    # 重试前断开连接，重建客户端
-                    self.logger.info("重试前断开旧连接，重建客户端...")
-                    self._setup_client(force_recreate=True)
-                    await self._sleep_with_cancel_polling(1)
-                    
+
+                    # BadRequestError 可能是请求格式问题，条件性重建客户端 + 指数退避
+                    if self._should_rebuild_client(e):
+                        self.logger.info("检测到网络层错误，重建客户端...")
+                        self._setup_client(force_recreate=True)
+                    await self._retry_backoff_sleep(attempt, f"BadRequestError: {e}")
+
             except Exception as e:
-                attempt += 1
+                # attempt 已在 while 开头自增
                 log_attempt = f"{attempt}/{max_retries}" if not is_infinite else f"Attempt {attempt}"
                 last_exception = e
 
@@ -608,15 +834,16 @@ class OpenAIHighQualityTranslator(CommonTranslator):
                      send_images = False
 
                 self.logger.warning(f"OpenAI高质量翻译出错 ({log_attempt}): {e}")
-                
+
                 if not is_infinite and attempt >= max_retries:
                     self.logger.error("OpenAI翻译在多次重试后仍然失败。即将终止程序。")
                     raise last_exception
-                
-                # 重试前断开连接，重建客户端
-                self.logger.info("重试前断开旧连接，重建客户端...")
-                self._setup_client(force_recreate=True)
-                await self._sleep_with_cancel_polling(1)
+
+                # 通用异常：仅在疑似网络层错误时重建客户端 + 指数退避
+                if self._should_rebuild_client(e):
+                    self.logger.info("检测到网络层错误，重建客户端...")
+                    self._setup_client(force_recreate=True)
+                await self._retry_backoff_sleep(attempt, str(e))
 
         # 只有在所有重试都失败后才会执行到这里
         raise last_exception if last_exception else Exception("OpenAI translation failed after all retries")

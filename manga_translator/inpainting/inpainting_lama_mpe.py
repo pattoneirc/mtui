@@ -215,6 +215,13 @@ class LamaMPEInpainter(OfflineInpainter):
                 return await self._infer_onnx(image, mask, inpainting_size, verbose)
             except Exception as e:
                 self.logger.warning(f'ONNX推理失败（{str(e)[:100]}），本次降级到PyTorch')
+                # 降级前先释放 ONNX session，避免显存/内存泄漏
+                if hasattr(self, 'session'):
+                    try:
+                        del self.session
+                    except Exception:
+                        pass
+                    self.backend = 'torch'
                 # 降级：加载PyTorch模型（.ckpt 应该已经在初始化时下载）
                 if not hasattr(self, 'model'):
                     self.logger.info('正在加载PyTorch模型...')

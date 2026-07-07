@@ -503,7 +503,15 @@ def main():
     except Exception as e:
         print(f"关闭日志处理器时出错: {e}", file=sys.stderr)
     
-    # 使用 os._exit 强制退出，防止守护线程阻塞
+    # 先运行 atexit 注册的清理钩子（PyTorch/ONNX/ctranslate2 等会用它释放显存、删 .lock）
+    # 用 atexit._run_exitfuncs() 而非 sys.exit，避免被卡住的 daemon 线程无限阻塞
+    try:
+        import atexit
+        atexit._run_exitfuncs()
+    except Exception as e:
+        print(f"运行 atexit 钩子时出错: {e}", file=sys.stderr)
+
+    # 强制退出，防止 daemon 线程阻塞
     os._exit(ret)
 
 if __name__ == '__main__':

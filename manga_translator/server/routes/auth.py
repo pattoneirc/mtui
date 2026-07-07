@@ -77,7 +77,8 @@ def _record_login_failure(client_ip: str, username: str) -> None:
     )
 
 
-def _clear_login_failure(username: str) -> None:
+def _clear_login_failure(client_ip: str, username: str) -> None:
+    _auth_rate_limiter.reset(f"auth:login:ip:{client_ip}")
     _auth_rate_limiter.reset(f"auth:login:user:{_normalized_username(username)}")
 
 
@@ -188,7 +189,7 @@ async def login(request: LoginRequest, req: Request):
         details={"session_id": session.session_id},
         result="success"
     )
-    _clear_login_failure(request.username)
+    _clear_login_failure(client_ip, request.username)
     
     return LoginResponse(
         success=True,
